@@ -1490,8 +1490,8 @@ static void run_state_machine(struct udevice *dev)
 		}
 		ret = tcpm_pd_send_source_caps(dev);
 		if (ret < 0) {
-			tcpm_set_state(dev, SRC_SEND_CAPABILITIES,
-				       PD_T_SEND_SOURCE_CAP);
+			tcpm_set_state_cond(dev, SRC_SEND_CAPABILITIES,
+					    PD_T_SEND_SOURCE_CAP);
 		} else {
 			/*
 			 * Per standard, we should clear the reset counter here.
@@ -1534,15 +1534,15 @@ static void run_state_machine(struct udevice *dev)
 		if (ret < 0) {
 			tcpm_pd_send_control(dev, PD_CTRL_REJECT);
 			if (!port->explicit_contract) {
-				tcpm_set_state(dev,
-					       SRC_WAIT_NEW_CAPABILITIES, 0);
+				tcpm_set_state_cond(dev,
+						    SRC_WAIT_NEW_CAPABILITIES, 0);
 			} else {
-				tcpm_set_state(dev, SRC_READY, 0);
+				tcpm_set_state_cond(dev, SRC_READY, 0);
 			}
 		} else {
 			tcpm_pd_send_control(dev, PD_CTRL_ACCEPT);
-			tcpm_set_state(dev, SRC_TRANSITION_SUPPLY,
-				       PD_T_SRC_TRANSITION);
+			tcpm_set_state_cond(dev, SRC_TRANSITION_SUPPLY,
+					    PD_T_SRC_TRANSITION);
 		}
 		break;
 	case SRC_TRANSITION_SUPPLY:
@@ -1657,7 +1657,7 @@ static void run_state_machine(struct udevice *dev)
 		ret = tcpm_pd_send_request(dev);
 		if (ret < 0) {
 			/* Let the Source send capabilities again. */
-			tcpm_set_state(dev, SNK_WAIT_CAPABILITIES, 0);
+			tcpm_set_state_cond(dev, SNK_WAIT_CAPABILITIES, 0);
 		} else {
 			tcpm_set_state_cond(dev, hard_reset_state(port),
 					    PD_T_SENDER_RESPONSE);
@@ -1683,7 +1683,7 @@ static void run_state_machine(struct udevice *dev)
 	/* Hard_Reset states */
 	case HARD_RESET_SEND:
 		tcpm_pd_transmit(dev, TCPC_TX_HARD_RESET, NULL);
-		tcpm_set_state(dev, HARD_RESET_START, 0);
+		tcpm_set_state_cond(dev, HARD_RESET_START, 0);
 		port->wait_dr_swap_message = false;
 		break;
 	case HARD_RESET_START:
@@ -1761,9 +1761,9 @@ static void run_state_machine(struct udevice *dev)
 		port->rx_msgid = -1;
 		tcpm_pd_send_control(dev, PD_CTRL_ACCEPT);
 		if (port->pwr_role == TYPEC_SOURCE)
-			tcpm_set_state(dev, SRC_SEND_CAPABILITIES, 0);
+			tcpm_set_state_cond(dev, SRC_SEND_CAPABILITIES, 0);
 		else
-			tcpm_set_state(dev, SNK_WAIT_CAPABILITIES, 0);
+			tcpm_set_state_cond(dev, SNK_WAIT_CAPABILITIES, 0);
 		break;
 	case SOFT_RESET_SEND:
 		port->message_id = 0;
@@ -2067,6 +2067,11 @@ void tcpm_pd_hard_reset(struct udevice *dev)
 
 	tcpm_reset_event_cnt(dev);
 	dev_dbg(dev, "TCPM: Received hard reset\n");
+
+	/* A hard reset discards messages being sent or waiting to be sent. */
+	port->queued_message = PD_MSG_NONE;
+	port->tx_status = TCPC_TX_DISCARDED;
+	port->tx_complete = true;
 
 	/* If a hard reset message is received during the port reset process,
 	 * we should ignore it, that is, do not set port->state to HARD_RESET_START.
