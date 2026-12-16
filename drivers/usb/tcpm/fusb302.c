@@ -50,6 +50,8 @@ struct fusb302_chip {
 	bool intr_togdone;
 	bool intr_bc_lvl;
 	bool intr_comp_chng;
+	/* INTERRUPT flags left for the next poll because STATUS0 was unreadable */
+	u8 interrupt_deferred;
 
 	/* port status */
 	bool vconn_on;
@@ -1179,6 +1181,7 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 	u8 interruptb;
 	u8 status0;
 	u8 status1;
+	bool hard_reset;
 	bool vbus_present;
 	bool comp_result;
 	bool intr_togdone;
@@ -1192,18 +1195,26 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 	intr_bc_lvl = chip->intr_bc_lvl;
 	intr_comp_chng = chip->intr_comp_chng;
 
-	ret = fusb302_i2c_read(dev, FUSB_REG_INTERRUPT, &interrupt);
-	if (ret)
-		return;
-	ret = fusb302_i2c_read(dev, FUSB_REG_INTERRUPTA, &interrupta);
-	if (ret)
-		return;
-	ret = fusb302_i2c_read(dev, FUSB_REG_INTERRUPTB, &interruptb);
-	if (ret)
-		return;
-	ret = fusb302_i2c_read(dev, FUSB_REG_STATUS0, &status0);
-	if (ret)
-		return;
+	/*
+	 * The interrupt registers clear on read. Once one has been read, its
+	 * events must be handled even if a later access fails, so from here
+	 * on a failure only skips the work that needs the failed access.
+	 */
+	if (fusb302_i2c_read(dev, FUSB_REG_INTERRUPT, &interrupt))
+		interrupt = 0;
+	interrupt |= chip->interrupt_deferred;
+	chip->interrupt_deferred = 0;
+	if (fusb302_i2c_read(dev, FUSB_REG_INTERRUPTA, &interrupta))
+		interrupta = 0;
+	if (fusb302_i2c_read(dev, FUSB_REG_INTERRUPTB, &interruptb))
+		interruptb = 0;
+	if (fusb302_i2c_read(dev, FUSB_REG_STATUS0, &status0)) {
+		/* VBUS_OK and COMP_CHNG need STATUS0: handle them next poll. */
+		chip->interrupt_deferred = interrupt &
+			(FUSB_REG_INTERRUPT_VBUSOK | FUSB_REG_INTERRUPT_COMP_CHNG);
+		interrupt &= ~chip->interrupt_deferred;
+		status0 = 0;
+	}
 
 	/*
 	 * Since we are polling the IRQs, avoid printing messages when there
@@ -1212,6 +1223,19 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 	if (interrupt != 0 || interrupta != 0 || interruptb != 0)
 		dev_dbg(dev, "IRQ: 0x%02x, a: 0x%02x, b: 0x%02x, status0: 0x%02x\n",
 			interrupt, interrupta, interruptb, status0);
+
+	/*
+	 * A received Hard Reset discards the message being sent, so act on it
+	 * first and then skip transmit results and reception for this poll.
+	 */
+	hard_reset = interrupta & FUSB_REG_INTERRUPTA_HARDRESET;
+	if (hard_reset) {
+		dev_dbg(dev, "IRQ: PD received hardreset\n");
+		ret = fusb302_pd_reset(dev);
+		if (ret)
+			dev_err(dev, "cannot PD reset, ret=%d\n", ret);
+		tcpm_pd_hard_reset(dev);
+	}
 
 	if (interrupt & FUSB_REG_INTERRUPT_VBUSOK) {
 		vbus_present = !!(status0 & FUSB_REG_STATUS0_VBUSOK);
@@ -1226,10 +1250,8 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 	if ((interrupta & FUSB_REG_INTERRUPTA_TOGDONE) && intr_togdone) {
 		dev_dbg(dev, "IRQ: TOGDONE\n");
 		ret = fusb302_handle_togdone(dev);
-		if (ret) {
+		if (ret)
 			dev_err(dev, "handle togdone error: %d\n", ret);
-			return;
-		}
 	}
 
 	if ((interrupt & FUSB_REG_INTERRUPT_BC_LVL) && intr_bc_lvl) {
@@ -1249,6 +1271,9 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 		}
 	}
 
+	if (hard_reset)
+		return;
+
 	if (interrupt & FUSB_REG_INTERRUPT_COLLISION) {
 		dev_dbg(dev, "IRQ: PD collision\n");
 		tcpm_pd_transmit_complete(dev, TCPC_TX_FAILED);
@@ -1262,22 +1287,9 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 	if (interrupta & FUSB_REG_INTERRUPTA_HARDSENT) {
 		dev_dbg(dev, "IRQ: PD hardreset sent\n");
 		ret = fusb302_pd_reset(dev);
-		if (ret) {
+		if (ret)
 			dev_err(dev, "cannot PD reset, ret=%d\n", ret);
-			return;
-		}
 		tcpm_pd_transmit_complete(dev, TCPC_TX_SUCCESS);
-	}
-
-	if (interrupta & FUSB_REG_INTERRUPTA_HARDRESET) {
-		dev_dbg(dev, "IRQ: PD received hardreset\n");
-		ret = fusb302_pd_reset(dev);
-		if (ret) {
-			dev_err(dev, "cannot PD reset, ret=%d\n", ret);
-			return;
-		}
-		tcpm_pd_hard_reset(dev);
-		return;
 	}
 
 	if (!chip->pd_rx_enabled || (interrupta & FUSB_REG_INTERRUPTA_HARDSENT))
