@@ -51,6 +51,7 @@ struct fusb302_chip {
 	/* port status */
 	bool vconn_on;
 	bool vbus_present;
+	bool pd_rx_enabled;
 	enum typec_cc_polarity cc_polarity;
 	enum typec_cc_status cc1;
 	enum typec_cc_status cc2;
@@ -558,8 +559,14 @@ static int fusb302_pd_set_interrupts(struct udevice *dev, bool on)
 
 static int fusb302_set_pd_rx(struct udevice *dev, bool on)
 {
+	struct fusb302_chip *chip = dev_get_priv(dev);
 	int ret;
 
+	/* TCPM can re-enter SNK_WAIT_CAPABILITIES with an offer queued. */
+	if (on && chip->pd_rx_enabled)
+		return 0;
+
+	chip->pd_rx_enabled = false;
 	ret = fusb302_pd_rx_flush(dev);
 	if (ret) {
 		dev_err(dev, "cannot flush pd rx buffer: %d\n", ret);
@@ -582,6 +589,7 @@ static int fusb302_set_pd_rx(struct udevice *dev, bool on)
 			on ? "on" : "off", ret);
 		goto done;
 	}
+	chip->pd_rx_enabled = on;
 	dev_dbg(dev, "set pd RX %s\n", on ? "on" : "off");
 done:
 	return ret;
