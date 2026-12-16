@@ -165,8 +165,6 @@ static enum typec_cc_status tcpm_rp_cc(struct tcpm_port *port)
 	return TYPEC_CC_RP_DEF;
 }
 
-static void tcpm_check_and_run_delayed_work(struct udevice *dev);
-
 static bool tcpm_transmit_helper(struct udevice *dev)
 {
 	const struct dm_tcpm_ops *drvops = dev_get_driver_ops(dev);
@@ -174,7 +172,6 @@ static bool tcpm_transmit_helper(struct udevice *dev)
 
 	drvops->poll_event(dev);
 	udelay(500);
-	tcpm_check_and_run_delayed_work(dev);
 	return port->tx_complete;
 }
 
@@ -483,7 +480,9 @@ static void tcpm_queue_message(struct udevice *dev,
 	struct tcpm_port *port = dev_get_uclass_plat(dev);
 
 	port->queued_message = message;
-	mod_tcpm_delayed_work(dev, 0);
+	/* A running state machine sends it when the current state returns. */
+	if (!port->state_machine_running)
+		mod_tcpm_delayed_work(dev, 0);
 }
 
 enum pdo_err {
