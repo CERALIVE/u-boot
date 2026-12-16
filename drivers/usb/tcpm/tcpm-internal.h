@@ -164,6 +164,9 @@ struct tcpm_port {
 	bool self_powered;
 
 	unsigned long delay_target;
+
+	/* timer_get_us() value at which the negotiation budget is spent */
+	unsigned long deadline;
 };
 
 extern const char * const tcpm_states[];
