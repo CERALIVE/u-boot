@@ -165,6 +165,18 @@ static enum typec_cc_status tcpm_rp_cc(struct tcpm_port *port)
 	return TYPEC_CC_RP_DEF;
 }
 
+/*
+ * U-Boot negotiates only while the port is being probed, within a budget
+ * set in tcpm_post_probe(). Once it is spent, no transmission starts and a
+ * wait for one is cut short, so the loops that wait for one end soon after.
+ */
+static long tcpm_time_left_us(struct udevice *dev)
+{
+	struct tcpm_port *port = dev_get_uclass_plat(dev);
+
+	return (long)(port->deadline - timer_get_us());
+}
+
 static bool tcpm_transmit_helper(struct udevice *dev)
 {
 	const struct dm_tcpm_ops *drvops = dev_get_driver_ops(dev);
@@ -183,7 +195,11 @@ static int tcpm_pd_transmit(struct udevice *dev,
 	struct tcpm_port *port = dev_get_uclass_plat(dev);
 	u32 timeout_us = PD_T_TCPC_TX_TIMEOUT * 1000;
 	bool tx_complete;
+	long left_us;
 	int ret;
+
+	if (tcpm_time_left_us(dev) <= 0)
+		return -ETIMEDOUT;
 
 	if (msg)
 		dev_dbg(dev, "TCPM: PD TX, header: %#x\n",
@@ -205,6 +221,11 @@ static int tcpm_pd_transmit(struct udevice *dev,
 	 * thus let's give everything a bit more time.
 	 */
 	timeout_us *= 5;
+	left_us = tcpm_time_left_us(dev);
+	if (left_us <= 0)
+		return -ETIMEDOUT;
+	if (left_us < timeout_us)
+		timeout_us = left_us;
 	ret = read_poll_timeout(tcpm_transmit_helper, tx_complete,
 				tx_complete, false, timeout_us, dev);
 	if (ret < 0) {
@@ -2246,6 +2267,13 @@ static void tcpm_poll_event(struct udevice *dev)
 		    (port->state == SNK_READY || port->state == SRC_READY))
 			break;
 
+		/* Every event restarts the count, so also check the budget. */
+		if (tcpm_time_left_us(dev) <= 0) {
+			dev_warn(dev, "TCPM: giving up after %d ms\n",
+				 PD_T_NO_RESPONSE);
+			break;
+		}
+
 		drvops->poll_event(dev);
 		port->poll_event_cnt++;
 		udelay(500);
@@ -2279,8 +2307,12 @@ static void tcpm_poll_event(struct udevice *dev)
 
 int tcpm_post_probe(struct udevice *dev)
 {
-	int ret = tcpm_port_init(dev);
+	struct tcpm_port *port = dev_get_uclass_plat(dev);
+	int ret;
 
+	/* Start the PD negotiation time budget. */
+	port->deadline = timer_get_us() + PD_T_NO_RESPONSE * 1000;
+	ret = tcpm_port_init(dev);
 	if (ret < 0) {
 		dev_err(dev, "failed to tcpm port init\n");
 		return ret;
