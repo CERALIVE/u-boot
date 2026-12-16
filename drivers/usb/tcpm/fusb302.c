@@ -11,10 +11,13 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <dm/device_compat.h>
+#include <u-boot/crc.h>
 #include <usb/tcpm.h>
 #include "fusb302_reg.h"
 
 #define FUSB302_MAX_MSG_LEN 0x1F
+#define FUSB302_RX_SOP_MASK 0xe0
+#define FUSB302_RX_SOP 0xe0
 
 enum toggling_mode {
 	TOGGLING_MODE_OFF,
@@ -1112,19 +1115,25 @@ static int fusb302_pd_read_message(struct udevice *dev,
 				   struct pd_message *msg)
 {
 	int len, ret;
-	u8 crc[4];
+	__le32 crc;
 	u8 token;
 
-	/* first SOP token */
-	ret = fusb302_i2c_read(dev, FUSB_REG_FIFOS, &token);
+	/*
+	 * first SOP token. If reading it fails, leave the FIFO for the next
+	 * poll: should the read have consumed the token, the next byte is a
+	 * header byte, which never matches because its revision is not 11b.
+	 */
+	ret = fusb302_i2c_block_read(dev, FUSB_REG_FIFOS, 1, &token);
 	if (ret)
-		return ret;
+		return -EAGAIN;
+	if ((token & FUSB302_RX_SOP_MASK) != FUSB302_RX_SOP)
+		return -EBADMSG;
+
 	ret = fusb302_i2c_block_read(dev, FUSB_REG_FIFOS, 2,
 				     (u8 *)&msg->header);
 	if (ret)
 		return ret;
 	len = pd_header_cnt_le(msg->header) * 4;
-	/* add 4 to length to include the CRC */
 	if (len > PD_MAX_PAYLOAD * 4) {
 		dev_err(dev, "PD message too long %d\n", len);
 		return -EINVAL;
@@ -1136,9 +1145,12 @@ static int fusb302_pd_read_message(struct udevice *dev,
 			return ret;
 	}
 	/* another 4 bytes to read CRC out */
-	ret = fusb302_i2c_block_read(dev, FUSB_REG_FIFOS, 4, crc);
+	ret = fusb302_i2c_block_read(dev, FUSB_REG_FIFOS, sizeof(crc), (u8 *)&crc);
 	if (ret)
 		return ret;
+	if (crc32(0, (u8 *)msg, sizeof(msg->header) + len) != le32_to_cpu(crc))
+		return -EBADMSG;
+
 	dev_dbg(dev, "Received PD message (header=0x%x len=%d)\n", msg->header, len);
 
 	/*
@@ -1166,6 +1178,7 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 	u8 interrupta;
 	u8 interruptb;
 	u8 status0;
+	u8 status1;
 	bool vbus_present;
 	bool comp_result;
 	bool intr_togdone;
@@ -1256,15 +1269,6 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 		tcpm_pd_transmit_complete(dev, TCPC_TX_SUCCESS);
 	}
 
-	if (interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS) {
-		dev_dbg(dev, "IRQ: PD tx success\n");
-		ret = fusb302_pd_read_message(dev, &pd_msg);
-		if (ret) {
-			dev_err(dev, "cannot read in PD message, ret=%d\n", ret);
-			return;
-		}
-	}
-
 	if (interrupta & FUSB_REG_INTERRUPTA_HARDRESET) {
 		dev_dbg(dev, "IRQ: PD received hardreset\n");
 		ret = fusb302_pd_reset(dev);
@@ -1273,15 +1277,30 @@ static void fusb302_interrupt_handle(struct udevice *dev)
 			return;
 		}
 		tcpm_pd_hard_reset(dev);
+		return;
 	}
 
-	if (interruptb & FUSB_REG_INTERRUPTB_GCRCSENT) {
-		dev_dbg(dev, "IRQ: PD sent good CRC\n");
-		ret = fusb302_pd_read_message(dev, &pd_msg);
-		if (ret) {
-			dev_err(dev, "cannot read in PD message, ret=%d\n", ret);
-			return;
-		}
+	if (!chip->pd_rx_enabled || (interrupta & FUSB_REG_INTERRUPTA_HARDSENT))
+		return;
+
+	/*
+	 * TX_SUCCESS and GCRCSENT can coalesce. Check the FIFO on every
+	 * poll, then check for activity in case a frame is still arriving.
+	 * Consume one frame per poll: TCPM can poll recursively while
+	 * transmitting and must see GoodCRC before handling the response.
+	 */
+	ret = fusb302_i2c_read(dev, FUSB_REG_STATUS1, &status1);
+	if (ret || (status1 & FUSB_REG_STATUS1_RX_EMPTY))
+		return;
+	ret = fusb302_i2c_read(dev, FUSB_REG_STATUS0, &status0);
+	if (ret || (status0 & FUSB_REG_STATUS0_ACTIVITY))
+		return;
+
+	ret = fusb302_pd_read_message(dev, &pd_msg);
+	if (ret && ret != -EAGAIN) {
+		/* A failed FIFO read may have consumed part of a frame. */
+		dev_err(dev, "cannot read PD message: %d\n", ret);
+		fusb302_pd_rx_flush(dev);
 	}
 }
 
